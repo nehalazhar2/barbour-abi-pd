@@ -45,8 +45,30 @@ test('stage: each planning and contract code maps as agreed', () => {
   for (const [p, want] of cases) assert.deepEqual(projectStageLabels(stamped(p)), want, JSON.stringify(p));
 });
 
-test('stage: planning and contract together show both, planning first', () => {
-  assert.deepEqual(projectStageLabels(stamped({ project_contract_stage: 7, project_planning_stage: 3 })), [SUBMITTED, AWARDED]);
+test('stage: only the CURRENT stage shows — a contract stage replaces the planning stage (Ben, 19 Nov)', () => {
+  for (const ps of [2, 3, 10, 11]) {
+    for (const [cs, want] of [[4, PRETENDER], [5, PRETENDER], [6, TENDER], [7, AWARDED]]) {
+      assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: ps, project_contract_stage: cs })), [want], `ps=${ps} cs=${cs}`);
+    }
+  }
+});
+
+test('stage: no contract stage, or one outside the mapping → the planning stage shows', () => {
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: 11 })), [APPROVED]);
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: 3, project_contract_stage: 99 })), [SUBMITTED]);
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: 3, project_contract_stage: ' ' })), [SUBMITTED]);
+});
+
+test('stage: contract stage shows even when the planning code maps to nothing', () => {
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: 1, project_contract_stage: 6 })), [TENDER]);
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: 99, project_contract_stage: 7 })), [AWARDED]);
+});
+
+test('stage: never more than one label', () => {
+  for (const ps of [undefined, 0, 1, 2, 3, 10, 11, 15, 16, 20, 99]) for (const cs of [undefined, 4, 5, 6, 7, 99]) for (const st of [undefined, 0, 19, 30]) {
+    const out = projectStageLabels(stamped({ project_planning_stage: ps, project_contract_stage: cs, project_stopped: st }));
+    assert.ok(out === undefined || out.length <= 1, `ps=${ps} cs=${cs} st=${st} → ${JSON.stringify(out)}`);
+  }
 });
 
 test('stage: codes outside the mapping give a known blank []', () => {
@@ -56,7 +78,8 @@ test('stage: codes outside the mapping give a known blank []', () => {
 });
 
 test('stage: string ids are accepted', () => {
-  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: '11', project_contract_stage: '6' })), [APPROVED, TENDER]);
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: '11', project_contract_stage: '6' })), [TENDER]);
+  assert.deepEqual(projectStageLabels(stamped({ project_planning_stage: '11' })), [APPROVED]);
 });
 
 test('stage: on hold / abandoned replace the stage, even a mapped one', () => {
@@ -158,7 +181,7 @@ const optionsFor = (over = {}) => async (key) => (key in over ? over[key] : allO
 test('build: writes sorted comma-joined option ids for both fields', async () => {
   const p = stamped({ project_planning_stage: 3, project_contract_stage: 7, project_materials: ['SW0216', 'RD0202'] });
   const out = await buildClassificationFields(p, { optionsFor: optionsFor(), fieldKeys: KEYS });
-  assert.deepEqual(out, { stageKey: '100,104', catKey: '200,213' });
+  assert.deepEqual(out, { stageKey: '104', catKey: '200,213' }); // current stage only: awarded
 });
 
 test('build: a known blank clears the field with null', async () => {

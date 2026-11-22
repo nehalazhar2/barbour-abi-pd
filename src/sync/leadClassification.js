@@ -3,7 +3,7 @@ import { fields } from '../pipedrive/customFields.js';
 import { getSetFieldOptions, normaliseOptionLabel } from '../pipedrive/leadFieldOptions.js';
 
 // Phase 2 / A7 — two multi-select Lead fields Wrekin filters and segments on:
-//   Project Stage          — the project's Barbour planning and/or contract stage
+//   Project Stage          — the project's CURRENT Barbour stage: contract stage once there is one, else planning (one label)
 //   Product Category Type  — which of 14 agreed categories its materials include
 // Scope + decisions: docs/Barbour Phase 2 deliverables.md (A7) and
 // docs/builds/2026-10-26-phase2-A7.md.
@@ -108,18 +108,21 @@ export function projectStageLabels(project) {
   // more likely means the fields didn't come back than that the project has no
   // stage — so don't clear.
   if (ps === undefined && cs === undefined) return undefined;
-  const out = new Set();
+  // Only the CURRENT stage shows (Ben, 19 Nov — a change to the original A7
+  // scope, which showed planning + contract together): once a project has a
+  // contract stage, its planning stage is history. No mapped contract stage →
+  // the planning stage. Never more than one label.
+  if (cs !== undefined) {
+    if (CONTRACT.has(cs)) return [CONTRACT.get(cs)];
+    warnOnce(`cs:${cs}`, `[classification] unmapped Barbour contract stage ${cs} (project ${project.project_id}) — falling back to the planning stage`);
+  }
   if (ps !== undefined) {
-    if (PLANNING.has(ps)) out.add(PLANNING.get(ps));
-    else if (!KNOWN_UNMAPPED_PLANNING.has(ps)) {
-      warnOnce(`ps:${ps}`, `[classification] unmapped Barbour planning stage ${ps} (project ${project.project_id}) — Project Stage left without a planning value`);
+    if (PLANNING.has(ps)) return [PLANNING.get(ps)];
+    if (!KNOWN_UNMAPPED_PLANNING.has(ps)) {
+      warnOnce(`ps:${ps}`, `[classification] unmapped Barbour planning stage ${ps} (project ${project.project_id}) — Project Stage left blank`);
     }
   }
-  if (cs !== undefined) {
-    if (CONTRACT.has(cs)) out.add(CONTRACT.get(cs));
-    else warnOnce(`cs:${cs}`, `[classification] unmapped Barbour contract stage ${cs} (project ${project.project_id}) — Project Stage left without a contract value`);
-  }
-  return PROJECT_STAGE_LABELS.filter((l) => out.has(l));
+  return [];
 }
 
 export function productCategoryLabels(project) {
