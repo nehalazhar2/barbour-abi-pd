@@ -48,6 +48,7 @@ Node.js daily cron on DigitalOcean that syncs Barbour ABI construction projects 
 3. **`refreshSync`** (`src/sync/refreshSync.js`) — NEW as of 2026-07-30. CRM-tagged projects republished in last 3d get re-processed. Owner + labels PRESERVED. Runs LAST (so a project just tag-synced doesn't get double-processed same run).
 
 All three land in `src/sync/processProject.js` for the actual role→org→person→lead upsert.
+Then (Phase 2) **`rollupSync`** refreshes the organisation roll-ups. See "Phase 2" below.
 
 ---
 
@@ -70,14 +71,22 @@ src/
     organisations.js  Org CRUD, address enrichment, dedup, roleTypes accumulation
     orgFieldOptions.js  PD option lookup cache for Barbour Role Types multi-enum
     leadFieldOptions.js PD option lookup cache for the Barbour Search multi-select
-    persons.js        Person CRUD, dedup by id → email → name+org
+    persons.js        Person CRUD, dedup by id → email → name+org; A2 contact labels; A3 Role Type write
+    personFieldOptions.js  PD option cache for person enum fields (Contact Role Type)
   sync/
     processProject.js  core per-project pipeline; owns pack-in-order + primary picks
     tagSync.js         tag flow
     filterSync.js      saved-search flow
     refreshSync.js     CRM-tag re-processor; creates missing leads as filter/tag-sourced
-    backfillReprocess.js  one-off re-process tool (BACKFILL_MODE=reprocess), 2 phases + email
+    catchupSync.js     weekly saved-search catch-up (OFF unless CATCHUP_ENABLED=true — currently off)
+    rollupSync.js      Phase 2 A1 org roll-up (end of runAll)
+    leadClassification.js  Phase 2 A7 Project Stage + Product Category Type
+    titleRules.js      Phase 2 A3 role-aware job-title matcher
+    contactRoleType.js Phase 2 A3 title → 10 Role Type groups
+    phase2Verify.js    pure helpers for scripts/verify-phase2.js
+    backfillReprocess.js  one-off re-process tool (BACKFILL_MODE=reprocess); phases filter/search/refresh/leads/rollup, BACKFILL_WINDOW gating + email
   utils/
+    runLock.js         one lock shared by daily run, catch-up and backfill
     logger.js          timestamped console log
     retry.js           exp backoff, error body surfacing
     alerts.js          Resend email on sync failure + backfill progress emails
@@ -214,33 +223,54 @@ Soft-deleted PD records are skipped everywhere. If you see "Cannot update a dele
 - **Refresh sync.** New third sync pass. CRM-tagged projects republished within 3d get re-processed. `preserveOwner: true` + `preserveLabels: true` — user's manual owner reassignments and source labels are preserved; Barbour-sourced fields (title, value, contacts, orgs) get refreshed. Client explicitly confirmed "Barbour info would be most recent" is desired.
 - **DRY_RUN logs bodies.** `maybeDryRun` in `pipedrive/client.js` now includes a truncated body snippet (2000 char cap) so DRY_RUN actually shows what would go in.
 
-## Queued work (as of 24 Sept 2026)
+## Phase 2 (live 16 Nov 2026, complete 22 Nov 2026)
 
-Awaiting the client — all four are change requests off the 22 Sept feedback, see
-`docs/FEEDBACK-RESPONSE-2026-09-23.md`:
+Scope: `docs/Barbour Phase 2 deliverables.md` (A1–A7 approved 26 Oct; **A5 was declined — never
+list or build it**). Build logs per item in `docs/builds/` (gitignored), latest
+`2026-11-16-phase2-contact-role-type.md` has the launch → A4 → close-out record. Final client report:
+https://claude.ai/artifact/9vzWdYi1Qo3cg42f1KzxmL (results, Ben's points, FAQ).
 
-- **Primary Contact label.** 99% of contacts (4,004/4,029) carry the PoOP label because nothing
-  checks whether a company-walk contact was already a named project contact. Agreed fix: named
-  contact → Primary Contact label + drop PoOP; company walk → PoOP only if not already Primary.
-  Self-correcting each run. *Blocked on Ben creating the label and sending its option id.*
-- **Role-aware job-title rule.** The 11 approved titles exclude most named contacts —
-  **998/1,375 leads (73%) have no primary contact**, and in a 60-lead sample 85% of those had
-  contacts dropped purely on title. Planned rule: accept looser titles when the company's Barbour
-  role already establishes relevance ("Engineer" at a Civil engineer firm). *Blocked on their
-  list of acceptable titles per role.*
-- **Organisation roll-up.** Proposed 1 Sept (`docs/ORG-VALUE-ROLLUP-PROPOSAL.md`), never signed
-  off. Root cause of 7 of their 8 complaints: a PD Lead has exactly ONE organisation, so every
-  other company sits in the Org 1–15 fields and does not appear on that org's record. Needs the
-  Note + two roll-up fields. *Blocked on go-ahead + fields created.*
-- **Rename PoOP → "Company Contact".** Ours means "from the company's people list", which is a
-  broader set than Barbour's own PoOP screen. Same name, different meaning — confuses Liam.
-- **PD-side renames** (Ben's team): Org 1..15 sidebar fields; delete legacy `PD_FIELD_ORG_ROLE`.
+| Item | What it does | Code | Env (set at BOTH DO levels) |
+|---|---|---|---|
+| A1 Org roll-up | Each Barbour org: Leads count + total Barbour Project Value + one (unpinned) note listing every project. Counts non-archived Barbour leads + open/won Barbour deals where the org is primary OR in Org 1–15. Runs at the end of `runAll`. Hash-based change detection; daily cap 1,500 writes (field writes first, rotating). Mass-zero guard: aborts if fewer than `ROLLUP_MIN_LEADS` leads were read | `src/sync/rollupSync.js` | `PD_FIELD_ORG_ROLLUP_VALUE`, `PD_FIELD_ORG_ROLLUP_COUNT`, `ROLLUP_MIN_LEADS=6000` (default 7000), `ROLLUP_MAX_WRITES` (default 1500), `ROLLUP_INCLUDE_DEALS` (default true) |
+| A2 Contact labels | **Primary Contact (1142)** = named on a SYNCED role (after `BARBOURABI_ROLES`/exclude filters) — even if found again in the company walk. **Company Contact (1066, the renamed PoOP label)** = company walk only. Never both; Primary is sticky (`contactLabelIds` in `persons.js`). User-applied labels are never clobbered (read current → merge) | `persons.js`, `processProject.js` | `PD_LABEL_PERSON_PRIMARY=1142`, `PD_LABEL_PERSON_COMPANY=1066`; `PD_LABEL_PERSON_POOP` cleared |
+| A3 Title rules | Approved list + role-aware extras: civil engineer → engineer\|sustainab; QS → project surveyor; contractor → estimat\|design\|pre-construction variants (`DEFAULT_ROLE_JOB_TITLES`). Dashes normalised | `src/sync/titleRules.js` | `ROLE_JOB_TITLES` **must stay UNSET** at both levels (a set value replaces the default and hides the contractor widening) |
+| A3 Contact Role Type | Person single-option field, 10 groups in agreed order, first match wins ("Design Engineer" → Engineer): Engineer · Sustainability · Quantity Surveyor · Estimating · Design · Pre-construction · Buying / Procurement · Commercial · Technical · Other. Recomputed from the Barbour title on every write; update with a blank title leaves it alone (duplicate Barbour records) | `src/sync/contactRoleType.js`, `src/pipedrive/personFieldOptions.js` | `PD_FIELD_PERSON_CONTACT_ROLE_TYPE=65c2d9b4ac9d3217a20f904b70546bae66c7a1be` (field 9125, options 1172 Engineer … 1181 Other) |
+| A4 One-off update | `BACKFILL_MODE=reprocess` + `BACKFILL_PHASES=leads,rollup` + `BACKFILL_WINDOW=19:00-06:15`: multi-night, pauses outside the window, shares `runLock` with the daily cron (cron scheduled FIRST so mornings are never missed). `noCreate` — never re-creates leads deleted in PD. Ran 18–21 Nov: 7,739 updated / 0 failed; then UNSET (22 Nov) | `src/sync/backfillReprocess.js`, `src/utils/runLock.js` | all three `BACKFILL_*` now **unset**; `BACKFILL_REPORT_EVERY_MINUTES=60` stays |
+| A6 Verifier | Read-only acceptance report (forces DRY_RUN) | `scripts/verify-phase2.js`, `src/sync/phase2Verify.js` | — |
+| A7 Lead fields | **Project Stage** (multi-select, but now ONE label): stop status (On Hold / Abandoned via `project_stopped`, Withdrawn via planning 20) wins; else **mapped contract stage wins over planning** (Ben, 19 Nov — changed 22 Nov, `e13e750`); else planning; else blank. **Product Category Type**: 14 hard-coded Barbour material codes (NOT `BARBOURABI_MATERIALS_SHORTLIST`, a different list). `undefined` = don't know → write nothing; `[]` = clear | `src/sync/leadClassification.js` | `PD_FIELD_LEAD_PROJECT_STAGE=311ed41a…`, `PD_FIELD_LEAD_PRODUCT_CATEGORY=6087e5f5…` |
 
-### Open with the client, not us
-- **Liverpool City Council (12782597)** and **Prospect Farm (12725671)** — leads archived by
-  their own team in Jan/Feb 2026, but the projects still carry the CRM tag, so tag-sync retries
-  and fails every single morning. Needs the tag removed in Barbour (preferred) or the lead
-  unarchived. Liverpool has failed the 07:00 run every day 19–24 Sept.
+Final state (22 Nov, live PD): leads with a named contact 23.8% → 36.3%; 2,964 Primary / 14,713 Company, 0 both;
+Role Type 17,701/17,701; 8,894/8,895 orgs with roll-up (the one without = shell org 59393 "Barbour ABI – Awaiting
+role data", by design); stage on 97.5% of leads, category 95.3%; A7 sample 20/20.
+
+One-off data fixes done by hand on 22 Nov (user-authorised, scripts were in the scratchpad, not the repo):
+filled Role Type on 286 old contacts from their stored Barbour Job Title; collapsed 3,694 two-stage leads to the
+contract stage. Neither needs repeating — the sync now produces both shapes itself.
+
+### Phase 2 gotchas
+- **`verify-phase2.js` A2 named-contact check over-counts.** It walks ALL Barbour roles, so people named on
+  unsynced roles (Flood risk / Transport consultant, Structural, M&E, Agent) show as "missing Primary". They are
+  correctly Company Contacts. Filter by `config.barbourabi.rolesToSync` + `excludeRoles` when judging (TODO: fix
+  the script). Its A1 "1 missing" is the shell org.
+- **The local `.env` does NOT have the Phase 2 keys.** For local read-only checks, pull them from the live spec
+  (`doctl apps spec get a1951044-0bb3-4c81-b6d2-804384f6f9e0`) into a scratchpad `p2env.sh` and `source` it.
+  The scratchpad gets wiped between sessions — rebuild it, don't assume it's there.
+- **The tag that makes tag-sync retry an archived lead is "Add to CRM" (id 67466), not "CRM".** tagSync only
+  swaps Add-to-CRM → CRM after a successful update, so an archived lead keeps its Add-to-CRM tag forever.
+  Liverpool City Council 12782597 failed every morning from Sept to 22 Nov; fixed by removing that tag
+  (Highway Framework tag kept). If a new daily `archived` failure appears, check that project's tags.
+- **Scheduling:** no live writes 06:30–08:00 London (the 07:00 run takes 20–60 min). A deploy restarts the
+  container and wipes `/tmp` (backfill resume state) — use `BACKFILL_LEADS_START_AFTER=<last pid>` to resume.
+- **Persons list endpoint** (`/v2/persons`, cursor, 500/page) returns `custom_fields` — fine for bulk audits;
+  ~52k persons ≈ 2 min.
+
+### Still open (22 Nov)
+- Wrekin to decide: keep or stop the "Matched products" materials note on Leads (it duplicates the tick boxes
+  but also lists non-category materials like "Car parking surface"). Pre-Phase-2 behaviour; removing it was
+  never in scope.
+- Duplicate orgs (Stantec, WSP, Colas…) — Barbour holds several company records per name; manual PD merge only.
+- PD-side renames (Ben's team): Org 1..15 sidebar fields; delete legacy `PD_FIELD_ORG_ROLE` field.
 
 ---
 
@@ -297,6 +327,12 @@ Never test writes without explicit user authorisation.
 | Change owner-preservation rules | `updateLead` in `leads.js` — `preserveOwner` / `preserveLabels` flags |
 | Add a new sync pass | Copy `refreshSync.js` shape, wire in `src/index.js` `runAll` |
 | Debug a 400 | Check `retry.js` error log — response body is dumped |
+| Change the Project Stage rule / codes | `projectStageLabels` in `leadClassification.js` (+ tests) |
+| Add/rename a Product Category | `PRODUCT_CATEGORY_CODES` in `leadClassification.js` + PD option (`pd-fields-admin.js create-a7 --apply`) |
+| Change Role Type groups | `CONTACT_ROLE_TYPES` in `contactRoleType.js` + `pd-fields-admin.js create-role-type --apply` |
+| Change role-aware title rules | `DEFAULT_ROLE_JOB_TITLES` in `titleRules.js` (keep `ROLE_JOB_TITLES` unset) |
+| Check Phase 2 health on live data | `node scripts/verify-phase2.js check --sample 20` (read-only; needs Phase 2 env) |
+| Run a multi-night re-process | `BACKFILL_MODE=reprocess BACKFILL_PHASES=leads,rollup BACKFILL_WINDOW=19:00-06:15` at both DO levels; unset all three after the COMPLETE email |
 
 ## Known Ben quirks
 
@@ -306,6 +342,6 @@ Never test writes without explicit user authorisation.
   60266, 61205, 61208, 61215). Barbour holds several company records under the same name, and
   org dedup correctly refuses to guess between >1 name match, so each new Barbour company id
   creates another PD org. Logs a WARN each time. Only a manual merge in PD fixes it.
-- **He archives leads he's finished with but leaves the CRM tag on in Barbour** — the sync then
-  retries them forever. See "Open with the client" above.
+- **He archives leads he's finished with but leaves the "Add to CRM" tag on in Barbour** — tag-sync then
+  retries them forever. See "Phase 2 gotchas" above (Liverpool, fixed 22 Nov).
 - PoOP job titles (`PEOPLE_ON_OTHER_PROJECTS_JOB_TITLES`) is editable via DO env var without deploy — 16 keywords as of 2026-07-30.
