@@ -23,6 +23,14 @@ async function alertSkipped(what, trigger) {
   await sendFailureAlert(new Error(`${what} skipped: another sync run was still in progress`), { trigger, reason: 'lock held' });
 }
 
+// A thrown axios error carries its request config — Barbour's Basic auth header
+// and x-api-key included — so JSON.stringify on it writes credentials into the
+// runtime logs. Log only the message for a failed pass.
+function statsForLog(stats) {
+  if (stats?.error) return JSON.stringify({ error: stats.error.message, status: stats.error.response?.status });
+  return JSON.stringify(stats);
+}
+
 async function runAll(trigger = 'cron') {
   if (!runLock.tryAcquire('daily')) {
     await alertSkipped('runAll', trigger);
@@ -62,7 +70,7 @@ async function runAll(trigger = 'cron') {
 
     const secs = ((Date.now() - start) / 1000).toFixed(1);
     logger.info(
-      `[runAll] finished in ${secs}s — tag=${JSON.stringify(tagStats)} filter=${JSON.stringify(filterStats)} refresh=${JSON.stringify(refreshStats)} rollup=${JSON.stringify(rollupStats)}`,
+      `[runAll] finished in ${secs}s — tag=${statsForLog(tagStats)} filter=${statsForLog(filterStats)} refresh=${statsForLog(refreshStats)} rollup=${statsForLog(rollupStats)}`,
     );
 
     // Alert on ANY sync failure, not just when all fail. A single-sync outage
