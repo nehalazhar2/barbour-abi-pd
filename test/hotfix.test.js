@@ -53,3 +53,29 @@ test('deal: empty id → null without searching', async () => {
   assert.equal(await findDealByBarbourId('', { search: async () => { searched += 1; return []; } }), null);
   assert.equal(searched, 0);
 });
+
+// ---------------------------------------------------------------------------
+// alreadyTagSynced (16 Dec 2026): WrekinAdmin can't remove Ben's "Add to CRM",
+// so tagSync must recognise a project it has already handled.
+// ---------------------------------------------------------------------------
+
+const { alreadyTagSynced } = await import('../src/sync/tagSync.js');
+const CRM = 72580, ADD = 67466, TAG_LABEL = 'tag-label', BARBOUR_LABEL = 'barbour-label';
+const tags = (...ids) => ids.map((tag_id) => ({ tag_id }));
+
+test('alreadyTagSynced: CRM tag + Tag-Sync lead → skip', () => {
+  assert.equal(alreadyTagSynced({ projectTags: tags(CRM, ADD), crmTagId: CRM, lead: { label_ids: [BARBOUR_LABEL, TAG_LABEL] }, tagSyncLabelId: TAG_LABEL }), true);
+});
+
+test('alreadyTagSynced: CRM from filterSync, lead has no Tag-Sync label → process', () => {
+  assert.equal(alreadyTagSynced({ projectTags: tags(CRM, ADD), crmTagId: CRM, lead: { label_ids: [BARBOUR_LABEL, 'filter-label'] }, tagSyncLabelId: TAG_LABEL }), false);
+});
+
+test('alreadyTagSynced: newly tagged, no CRM / no lead → process', () => {
+  assert.equal(alreadyTagSynced({ projectTags: tags(ADD), crmTagId: CRM, lead: { label_ids: [TAG_LABEL] }, tagSyncLabelId: TAG_LABEL }), false);
+  assert.equal(alreadyTagSynced({ projectTags: tags(CRM, ADD), crmTagId: CRM, lead: null, tagSyncLabelId: TAG_LABEL }), false);
+});
+
+test('alreadyTagSynced: Tag-Sync label not configured → process (never skip blind)', () => {
+  assert.equal(alreadyTagSynced({ projectTags: tags(CRM, ADD), crmTagId: CRM, lead: { label_ids: [TAG_LABEL] }, tagSyncLabelId: undefined }), false);
+});
